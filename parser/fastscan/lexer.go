@@ -304,15 +304,7 @@ func (l *lexer) readIdentifier(first rune) string {
 	for {
 		if len(l.input.unread) == 0 {
 			buffer := l.input.buffered()
-			n := 0
-			for n < len(buffer) {
-				c := buffer[n]
-				if c != '_' && (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') {
-					break
-				}
-
-				n++
-			}
+			n := identifierPrefix(buffer)
 
 			l.scratch = append(l.scratch, buffer[:n]...)
 			l.curCol += n

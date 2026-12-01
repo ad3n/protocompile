@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/descriptorpb"
@@ -30,6 +31,30 @@ import (
 	"github.com/ad3n/protocompile/ast"
 	"github.com/ad3n/protocompile/internal"
 	"github.com/ad3n/protocompile/internal/tags"
+)
+
+const (
+	maxPooledCommentGroups = 64
+	maxPooledUsedComments  = 1024
+)
+
+var sourceCodeInfoPool = sync.Pool{New: func() any { return new(sourceCodeInfo) }}
+
+type (
+	sourceCodeInfo struct {
+		file            *ast.FileNode
+		commentsUsed    map[int]struct{}
+		locs            []*descriptorpb.SourceCodeInfo_Location
+		leadingGroups   []subComments
+		trailingGroups  []subComments
+		extraComments   bool
+		extraOptionLocs bool
+	}
+
+	subComments struct {
+		c       ast.Comments
+		offs, n int
+	}
 )
 
 // OptionIndex is a mapping of AST nodes that define options to corresponding
@@ -96,12 +121,41 @@ func GenerateSourceInfo(file *ast.FileNode, opts OptionIndex, genOpts ...Generat
 	if file == nil {
 		return nil
 	}
-	sci := sourceCodeInfo{file: file, commentsUsed: map[ast.SourcePos]struct{}{}}
+
+	sci := sourceCodeInfoPool.Get().(*sourceCodeInfo)
+	sci.file = file
+	defer sci.release()
+
 	for _, sourceInfoOpt := range genOpts {
-		sourceInfoOpt.apply(&sci)
+		sourceInfoOpt.apply(sci)
 	}
-	generateSourceInfoForFile(opts, &sci, file)
+
+	generateSourceInfoForFile(opts, sci, file)
 	return &descriptorpb.SourceCodeInfo{Location: sci.locs}
+}
+
+func (sci *sourceCodeInfo) release() {
+	used := sci.commentsUsed
+	leading := sci.leadingGroups
+	trailing := sci.trailingGroups
+	*sci = sourceCodeInfo{}
+	if len(used) <= maxPooledUsedComments {
+		clear(used)
+		sci.commentsUsed = used
+	}
+
+	sci.leadingGroups = resetCommentGroups(leading)
+	sci.trailingGroups = resetCommentGroups(trailing)
+	sourceCodeInfoPool.Put(sci)
+}
+
+func resetCommentGroups(groups []subComments) []subComments {
+	if cap(groups) > maxPooledCommentGroups {
+		return nil
+	}
+
+	clear(groups[:cap(groups)])
+	return groups[:0]
 }
 
 // GenerateOption represents an option for how source code info is generated.
@@ -642,14 +696,6 @@ func generateSourceCodeInfoForMethod(opts OptionIndex, sci *sourceCodeInfo, n *a
 	}
 }
 
-type sourceCodeInfo struct {
-	file            *ast.FileNode
-	commentsUsed    map[ast.SourcePos]struct{}
-	locs            []*descriptorpb.SourceCodeInfo_Location
-	extraComments   bool
-	extraOptionLocs bool
-}
-
 func (sci *sourceCodeInfo) newLocWithoutComments(n ast.Node, path []int32) {
 	var start, end ast.SourcePos
 	if n == sci.file {
@@ -719,14 +765,14 @@ func (sci *sourceCodeInfo) newLocWithComments(n ast.Node, path []int32) {
 	sci.newLocWithGivenComments(nodeInfo, detachedComments, leadingComments, trailingComments, path)
 }
 
-func (sci *sourceCodeInfo) newLocWithGivenComments(nodeInfo ast.NodeInfo, detachedComments []comments, leadingComments comments, trailingComments comments, path []int32) {
+func (sci *sourceCodeInfo) newLocWithGivenComments(nodeInfo ast.NodeInfo, detachedComments []subComments, leadingComments, trailingComments subComments, path []int32) {
 	if (len(detachedComments) > 0 && sci.commentUsed(detachedComments[0])) ||
 		(len(detachedComments) == 0 && sci.commentUsed(leadingComments)) {
 		detachedComments = nil
-		leadingComments = ast.EmptyComments
+		leadingComments = subComments{}
 	}
 	if sci.commentUsed(trailingComments) {
-		trailingComments = ast.EmptyComments
+		trailingComments = subComments{}
 	}
 
 	var trail *string
@@ -753,16 +799,6 @@ func (sci *sourceCodeInfo) newLocWithGivenComments(nodeInfo ast.NodeInfo, detach
 	})
 }
 
-type comments interface {
-	Len() int
-	Index(int) ast.Comment
-}
-
-type subComments struct {
-	c       ast.Comments
-	offs, n int
-}
-
 func (s subComments) Len() int {
 	return s.n
 }
@@ -774,53 +810,55 @@ func (s subComments) Index(i int) ast.Comment {
 	return s.c.Index(i + s.offs)
 }
 
-func (sci *sourceCodeInfo) getLeadingComments(n ast.Node) ([]comments, comments) {
+func (sci *sourceCodeInfo) getLeadingComments(n ast.Node) ([]subComments, subComments) {
 	s := n.Start()
 	info := sci.file.TokenInfo(s)
 	var prevInfo ast.NodeInfo
 	if prev, ok := sci.file.Tokens().Previous(s); ok {
 		prevInfo = sci.file.TokenInfo(prev)
 	}
-	_, d, l := sci.attributeComments(prevInfo, info)
-	return d, l
+
+	sci.leadingGroups = groupComments(sci.leadingGroups[:0], info.LeadingComments())
+	trail, detached := sci.attributeComments(prevInfo, info, sci.leadingGroups)
+	return sci.maybeAttach(prevInfo, info, trail.Len() > 0, detached)
 }
 
-func (sci *sourceCodeInfo) getTrailingComments(n ast.Node) comments {
+func (sci *sourceCodeInfo) getTrailingComments(n ast.Node) subComments {
 	e := n.End()
 	next, ok := sci.file.Tokens().Next(e)
 	if !ok {
-		return ast.EmptyComments
+		return subComments{}
 	}
+
 	info := sci.file.TokenInfo(e)
 	nextInfo := sci.file.TokenInfo(next)
-	t, _, _ := sci.attributeComments(info, nextInfo)
-	return t
+	sci.trailingGroups = groupComments(sci.trailingGroups[:0], nextInfo.LeadingComments())
+	trail, _ := sci.attributeComments(info, nextInfo, sci.trailingGroups)
+	return trail
 }
 
-func (sci *sourceCodeInfo) attributeComments(prevInfo, info ast.NodeInfo) (t comments, d []comments, l comments) {
-	detached := groupComments(info.LeadingComments())
-	var trail comments
-	if prevInfo.IsValid() {
-		trail = comments(prevInfo.TrailingComments())
-		if trail.Len() == 0 {
-			trail, detached = sci.maybeDonate(prevInfo, info, detached)
-		}
-	} else {
-		trail = ast.EmptyComments
+func (sci *sourceCodeInfo) attributeComments(prevInfo, info ast.NodeInfo, detached []subComments) (subComments, []subComments) {
+	if !prevInfo.IsValid() {
+		return subComments{}, detached
 	}
-	detached, lead := sci.maybeAttach(prevInfo, info, trail.Len() > 0, detached)
-	return trail, detached, lead
+
+	trail := prevInfo.TrailingComments()
+	if trail.Len() == 0 {
+		return sci.maybeDonate(prevInfo, info, detached)
+	}
+
+	return subComments{c: trail, n: trail.Len()}, detached
 }
 
-func (sci *sourceCodeInfo) maybeDonate(prevInfo ast.NodeInfo, info ast.NodeInfo, lead []comments) (t comments, l []comments) {
+func (sci *sourceCodeInfo) maybeDonate(prevInfo ast.NodeInfo, info ast.NodeInfo, lead []subComments) (subComments, []subComments) {
 	if len(lead) == 0 {
 		// nothing to donate
-		return ast.EmptyComments, nil
+		return subComments{}, nil
 	}
 	firstCommentPos := lead[0].Index(0)
 	if firstCommentPos.Start().Line > prevInfo.End().Line+1 {
 		// first comment is detached from previous token, so can't be a trailing comment
-		return ast.EmptyComments, lead
+		return subComments{}, lead
 	}
 	if len(lead) > 1 {
 		// multiple groups? then donate first comment to previous token
@@ -841,7 +879,7 @@ func (sci *sourceCodeInfo) maybeDonate(prevInfo ast.NodeInfo, info ast.NodeInfo,
 			lastCommentPos.End().Line == info.Start().Line {
 			// protoc does not donate if prev and next token are on the same line since it's
 			// ambiguous which one should get the comment; so we mirror that here
-			return ast.EmptyComments, lead
+			return subComments{}, lead
 		}
 		// But with extra comments, we always donate in this situation in order to capture
 		// more comments. Because otherwise, these comments are lost since these symbols
@@ -849,12 +887,12 @@ func (sci *sourceCodeInfo) maybeDonate(prevInfo ast.NodeInfo, info ast.NodeInfo,
 		return comment, nil
 	}
 	// cannot donate
-	return ast.EmptyComments, lead
+	return subComments{}, lead
 }
 
-func (sci *sourceCodeInfo) maybeAttach(prevInfo ast.NodeInfo, info ast.NodeInfo, hasTrail bool, lead []comments) (d []comments, l comments) {
+func (sci *sourceCodeInfo) maybeAttach(prevInfo ast.NodeInfo, info ast.NodeInfo, hasTrail bool, lead []subComments) ([]subComments, subComments) {
 	if len(lead) == 0 {
-		return nil, ast.EmptyComments
+		return nil, subComments{}
 	}
 
 	if len(lead) == 1 && !hasTrail && prevInfo.IsValid() {
@@ -865,7 +903,7 @@ func (sci *sourceCodeInfo) maybeAttach(prevInfo ast.NodeInfo, info ast.NodeInfo,
 		attachedToNext := comment.Index(comment.Len()-1).End().Line == info.Start().Line
 		if attachedToPrevious && attachedToNext {
 			// Since attachment is ambiguous, leave it detached.
-			return lead, ast.EmptyComments
+			return lead, subComments{}
 		}
 	}
 
@@ -874,7 +912,7 @@ func (sci *sourceCodeInfo) maybeAttach(prevInfo ast.NodeInfo, info ast.NodeInfo,
 		return lead[:len(lead)-1], lastComment
 	}
 
-	return lead, ast.EmptyComments
+	return lead, subComments{}
 }
 
 func makeSpan(start, end ast.SourcePos) []int32 {
@@ -884,24 +922,29 @@ func makeSpan(start, end ast.SourcePos) []int32 {
 	return []int32{int32(start.Line) - 1, int32(start.Col) - 1, int32(end.Line) - 1, int32(end.Col) - 1}
 }
 
-func (sci *sourceCodeInfo) commentUsed(c comments) bool {
+func (sci *sourceCodeInfo) commentUsed(c subComments) bool {
 	if c.Len() == 0 {
 		return false
 	}
-	pos := c.Index(0).Start()
+
+	pos := c.Index(0).Start().Offset
 	if _, ok := sci.commentsUsed[pos]; ok {
 		return true
+	}
+
+	if sci.commentsUsed == nil {
+		sci.commentsUsed = make(map[int]struct{})
 	}
 
 	sci.commentsUsed[pos] = struct{}{}
 	return false
 }
 
-func groupComments(cmts ast.Comments) []comments {
+func groupComments(groups []subComments, cmts ast.Comments) []subComments {
 	if cmts.Len() == 0 {
-		return nil
+		return groups
 	}
-	var groups []comments
+
 	singleLineStyle := cmts.Index(0).RawText()[:2] == "//"
 	line := cmts.Index(0).End().Line
 	start := 0
@@ -921,7 +964,7 @@ func groupComments(cmts ast.Comments) []comments {
 	return groups
 }
 
-func (sci *sourceCodeInfo) combineComments(comments comments) string {
+func (sci *sourceCodeInfo) combineComments(comments subComments) string {
 	if comments.Len() == 0 {
 		return ""
 	}
