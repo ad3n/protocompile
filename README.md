@@ -3,7 +3,6 @@
 # Protocompile
 
 [![Build](https://github.com/ad3n/protocompile/actions/workflows/ci.yaml/badge.svg?branch=main)](https://github.com/ad3n/protocompile/actions/workflows/ci.yaml)
-[![Report Card](https://goreportcard.com/badge/github.com/ad3n/protocompile)](https://goreportcard.com/report/github.com/ad3n/protocompile)
 [![GoDoc](https://pkg.go.dev/badge/github.com/ad3n/protocompile.svg)](https://pkg.go.dev/github.com/ad3n/protocompile)
 
 This repo contains a parsing/linking engine for Protocol Buffers, written in pure Go. It is suitable as an alternative
